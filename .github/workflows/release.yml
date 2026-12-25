@@ -2,19 +2,22 @@
 # build.publish) whenever a version tag is pushed, or by hand from the Actions tab. Installed copies then
 # pick the new version up on their own (desktop/main.mjs). `npm run release` does the same from one computer.
 #
-# Needs one repository secret: RELEASES_TOKEN, a classic personal access token with the "repo" scope.
-# (A fine-grained token with Contents: read and write passes the check below but GitHub still refuses
-# release-asset uploads from it with "Resource not accessible by personal access token".)
+# Needs one secret, RELEASES_TOKEN: a personal access token that can write to the releases repository. Keep it
+# in the "release" environment (Settings, Environments), not with the repository's secrets, so no other job can
+# ask for it. A classic token with the "repo" scope can write to every repository of the account; a fine-grained
+# one for the releases repository alone (Contents: read and write) is safer. An earlier try with a fine-grained
+# one was refused for uploads ("Resource not accessible by personal access token"), so test it with a release.
 #
 # The Windows installer is unsigned until a signing certificate is added, so Windows shows a SmartScreen
-# warning; the job attaches SHA256SUMS-windows.txt to the release so a download can be checked (SECURITY.md).
+# warning; the publish job attaches SHA256SUMS-windows.txt to the release so a download can be checked (SECURITY.md).
 #
 # The Android job builds an unsigned APK and attaches it to the run as an artifact, together with apksigner,
 # for signing on the owner's computer with the project's keystore (docs/ANDROID-APK.md). The keystore never
 # leaves that computer, so the signed APK is uploaded to the release by hand.
 #
-# Supply chain: every action below is pinned to a commit SHA (the version is in the trailing comment), and
-# the workflow's own GITHUB_TOKEN can only read this repository.
+# Supply chain: every action below is pinned to a commit SHA (the version is in the trailing comment), the
+# workflow's own GITHUB_TOKEN can only read this repository, and npm packages never run in a job that has the
+# releases token (publish-release.test.mjs holds that).
 name: Release
 
 on:
@@ -26,7 +29,24 @@ permissions:
   contents: read
 
 jobs:
+  # fail fast, and say why, when the token can't write to the releases repository
+  token:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release
+    steps:
+      - name: Check the releases token
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then echo "::error::RELEASES_TOKEN secret is not set"; exit 1; fi
+          repo=jamesbobdev-gif/dailyscroll-releases
+          perms=$(gh api "repos/$repo" --jq '.permissions' 2>&1) || { echo "::error::RELEASES_TOKEN can't read $repo: $perms"; exit 1; }
+          echo "$perms" | grep -q '"push":true' || { echo "::error::RELEASES_TOKEN has no write (Contents: read and write) access to $repo"; exit 1; }
+
+  # builds and tests, with no token: this job runs every npm package the app and its tools are made of
   windows:
+    needs: token
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -38,52 +58,45 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             desktop/package-lock.json
-      # fail fast, and say why, when the token can't write to the releases repository
-      - name: Check the releases token
-        env:
-          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
-        shell: bash
-        run: |
-          if [ -z "$GH_TOKEN" ]; then echo "RELEASES_TOKEN secret is not set"; exit 1; fi
-          repo=$(node -p "const p=require('./desktop/package.json').build.publish; p.owner+'/'+p.repo")
-          perms=$(gh api "repos/$repo" --jq '.permissions' 2>&1) || { echo "RELEASES_TOKEN can't read $repo: $perms"; exit 1; }
-          echo "token permissions on $repo: $perms"
-          echo "$perms" | grep -q '"push":true' || { echo "RELEASES_TOKEN has no write (Contents: read and write) access to $repo"; exit 1; }
       - run: npm ci
       - run: npm test
       - run: npm run check
-      - run: npm ci
+      # no package's own install script runs in what makes the installer: nothing there needs one
+      - run: npm ci --ignore-scripts
         working-directory: desktop
-      - name: Build and publish
+      - name: Build
         working-directory: desktop
         env:
-          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npm run build -- --publish always
-      # SHA-256 of the installer, so a download can be checked against the release page
-      - name: Checksums
-        env:
-          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
-        shell: bash
-        run: |
-          cd desktop/dist
-          files=(Daily-Scroll-Setup-*.exe)
-          [ -e "${files[0]}" ] || { echo "no installer in desktop/dist/"; exit 1; }
-          sha256sum "${files[@]}" > SHA256SUMS-windows.txt
-          cat SHA256SUMS-windows.txt
-          repo=$(node -p "const p=require('../package.json').build.publish; p.owner+'/'+p.repo")
-          # the release this run publishes to: the pushed tag, or v<desktop/package.json version> when started by hand
-          if [ "$GITHUB_REF_TYPE" = tag ]; then TAG="$GITHUB_REF_NAME"; else TAG="v$(node -p "require('../package.json').version")"; fi
-          gh release upload --repo "$repo" "$TAG" SHA256SUMS-windows.txt --clobber
+        run: npm run build -- --publish never
+      # what the publish job below puts on the release (scripts/publish-release.mjs says which of these)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: installer-windows
           path: |
             desktop/dist/*.exe
-            desktop/dist/*.yml
+            desktop/dist/latest.yml
             desktop/dist/*.blockmap
-            desktop/dist/SHA256SUMS-windows.txt
-          if-no-files-found: ignore
+          if-no-files-found: error
+
+  publish:
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # the "release" environment is where RELEASES_TOKEN belongs (README, Releases)
+    environment: release
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: installer-windows
+          path: built
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: node scripts/publish-release.mjs built
 
   android:
     runs-on: ubuntu-latest
